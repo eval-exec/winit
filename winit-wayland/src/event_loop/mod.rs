@@ -16,6 +16,7 @@ use calloop::ping::Ping;
 use dpi::LogicalSize;
 use rustix::event::{PollFd, PollFlags};
 use rustix::pipe::{self, PipeFlags};
+use sctk::data_device_manager::data_device::DataDeviceData;
 use sctk::data_device_manager::{ReadPipe, data_offer};
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::{Connection, QueueHandle, globals};
@@ -40,7 +41,7 @@ use winit_core::window::{Theme, WindowType};
 
 use crate::dnd::{MimeData, dnd_action_winit_to_wl};
 use crate::types::cursor::WaylandCustomCursor;
-use crate::{DragSource, MimeType, image_to_buffer, make_data_transfer_id};
+use crate::{ClipboardOffer, DragSource, MimeType, image_to_buffer, make_data_transfer_id};
 
 mod proxy;
 pub mod sink;
@@ -978,7 +979,9 @@ impl RootActiveEventLoop for ActiveEventLoop {
                 .focused_seats()
                 .find_map(|seat_id| {
                     // HACK: How do we get the correct seat for pointers here?
-                    state.seats.get(seat_id).filter(|seat| seat.data_device().is_some())
+                    state.seats.get(seat_id).filter(|seat| {
+                        seat.data_device().is_some() && seat.pointer_data().is_some()
+                    })
                 })
                 .ok_or(NotSupportedError::new(NO_POINTER_CAP_ERROR_MSG))?;
             let data_device =
@@ -1027,6 +1030,30 @@ impl fmt::Display for UnknownDataTransfer {
 impl std::error::Error for UnknownDataTransfer {}
 
 impl ActiveEventLoop {
+    pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
+        let state = self.state.borrow();
+        let windows = state.windows.borrow();
+        let (_, seat) = state
+            .seats
+            .values()
+            .filter_map(|seat| {
+                let (window_id, order) = seat.keyboard_focus()?;
+                // The surface can be torn down before its keyboard Leave arrives.
+                windows.contains_key(&window_id).then_some((order, seat))
+            })
+            .max_by_key(|(order, _)| *order)?;
+        let device = seat.data_device()?;
+        let selection = device.inner().data::<DataDeviceData>()?.selection_offer()?;
+        if !selection.inner().is_alive() {
+            return None;
+        }
+        Some(ClipboardOffer {
+            connection: self.handle.connection.clone(),
+            offer: selection.inner().clone(),
+            mime_types: selection.with_mime_types(|types| types.to_vec()),
+        })
+    }
+
     fn clear_exit(&self) {
         self.exit.set(None)
     }
